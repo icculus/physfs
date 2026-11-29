@@ -53,8 +53,70 @@ typedef struct CUEBINInfo
 } CUEBINInfo;
 
 
+#define CUEBIN_RAW_BIT ((PHYSFS_uint64) 1 << 62)
+
+
 static void cueBinFreeInfo(CUEBINInfo *info);
 static const PHYSFS_Io CUEBIN_Io;
+
+
+static int cueBinFindSector(CUEBINInfo *info, PHYSFS_uint64 sector,
+                            CUEBINFile **file, CUEBINTrack **track,
+                            PHYSFS_uint64 *track_sector)
+{
+    int i;
+    int j;
+
+    for (i = 0; i < info->file_count; i++)
+    {
+        for (j = 0; j < info->files[i].track_count; j++)
+        {
+            CUEBINTrack *current = &info->files[i].tracks[j];
+
+            if (sector < current->sector_count)
+            {
+                *file = &info->files[i];
+                *track = current;
+                *track_sector = sector;
+                return 1;
+            }
+
+            sector -= current->sector_count;
+        }
+    }
+
+    return 0;
+} /* cueBinFindSector */
+
+
+static int cueBinFindLogical(CUEBINInfo *info, PHYSFS_uint64 position,
+                             CUEBINFile **file, CUEBINTrack **track,
+                             PHYSFS_uint64 *track_position)
+{
+    int i;
+    int j;
+
+    for (i = 0; i < info->file_count; i++)
+    {
+        for (j = 0; j < info->files[i].track_count; j++)
+        {
+            CUEBINTrack *current = &info->files[i].tracks[j];
+            const PHYSFS_uint64 length = current->sector_count * current->logical_sector_size;
+
+            if (position < length)
+            {
+                *file = &info->files[i];
+                *track = current;
+                *track_position = position;
+                return 1;
+            }
+
+            position -= length;
+        }
+    }
+
+    return 0;
+} /* cueBinFindLogical */
 
 
 static PHYSFS_sint64 CUEBIN_read(PHYSFS_Io *io, void *buf, PHYSFS_uint64 len)
@@ -72,50 +134,26 @@ static PHYSFS_sint64 CUEBIN_read(PHYSFS_Io *io, void *buf, PHYSFS_uint64 len)
         PHYSFS_uint64 position = info->position;
         CUEBINFile *file = NULL;
         CUEBINTrack *track = NULL;
-        int i;
-        int j;
 
-        for (i = 0; i < info->file_count; i++)
+        if (position & CUEBIN_RAW_BIT)
         {
-            PHYSFS_uint64 file_byte_length = 0;
+            const PHYSFS_uint64 raw_position = position & ~CUEBIN_RAW_BIT;
 
-            for (j = 0; j < info->files[i].track_count; j++)
-            {
-                CUEBINTrack *current = &info->files[i].tracks[j];
-                file_byte_length += current->sector_count * current->logical_sector_size;
-            }
+            BAIL_IF(!cueBinFindSector(info, raw_position / 2352, &file, &track, &sector), PHYSFS_ERR_PAST_EOF, -1);
 
-            if (position < file_byte_length)
-            {
-                file = &info->files[i];
-                break;
-            }
-
-            position -= file_byte_length;
+            sector_offset = raw_position % 2352;
+            physical_offset = (track->index0 + sector) * track->sector_size + sector_offset;
+            available = track->sector_size - sector_offset;
         }
-
-        BAIL_IF(!file, PHYSFS_ERR_PAST_EOF, -1);
-
-        for (i = 0; i < file->track_count; i++)
+        else
         {
-            CUEBINTrack *current = &file->tracks[i];
-            PHYSFS_uint64 track_byte_length = current->sector_count * current->logical_sector_size;
+            BAIL_IF(!cueBinFindLogical(info, position, &file, &track, &position), PHYSFS_ERR_PAST_EOF, -1);
 
-            if (position < track_byte_length)
-            {
-                track = current;
-                break;
-            }
-
-            position -= track_byte_length;
+            sector = position / track->logical_sector_size;
+            sector_offset = position % track->logical_sector_size;
+            physical_offset = (track->index0 + sector) * track->sector_size + track->data_offset + sector_offset;
+            available = track->logical_sector_size - sector_offset;
         }
-
-        BAIL_IF(!track, PHYSFS_ERR_PAST_EOF, -1);
-
-        sector = position / track->logical_sector_size;
-        sector_offset = position % track->logical_sector_size;
-        physical_offset = (track->index0 + sector) * track->sector_size + track->data_offset + sector_offset;
-        available = track->logical_sector_size - sector_offset;
 
         if (available > remaining)
             available = remaining;
@@ -150,7 +188,8 @@ static int CUEBIN_seek(PHYSFS_Io *io, PHYSFS_uint64 offset)
 {
     CUEBINInfo *info = (CUEBINInfo *) io->opaque;
 
-    BAIL_IF(offset > (PHYSFS_uint64) io->length(io), PHYSFS_ERR_PAST_EOF, 0);
+    if (!(offset & CUEBIN_RAW_BIT))
+        BAIL_IF(offset > (PHYSFS_uint64) io->length(io), PHYSFS_ERR_PAST_EOF, 0);
 
     info->position = offset;
 
@@ -481,6 +520,20 @@ static int cueBinParse(CUEBINInfo *info, char *cue)
 } /* cueBinParse */
 
 
+static int cueBinIsStream(CUEBINFile *file, CUEBINTrack *track, PHYSFS_uint64 track_sector)
+{
+    PHYSFS_uint8 subheader[8];
+
+    if (!file->io->seek(file->io, (track->index0 + track_sector) * track->sector_size + 16))
+        return 0;
+
+    if (file->io->read(file->io, subheader, sizeof(subheader)) != (PHYSFS_sint64) sizeof(subheader))
+        return 0;
+
+    return (subheader[2] & 0x60) != 0;
+} /* cueBinIsStream */
+
+
 static void cuebinPatchTree(__PHYSFS_DirTreeEntry *tree_entry, CUEBINInfo *info)
 {
     while (tree_entry != NULL)
@@ -520,6 +573,15 @@ static void cuebinPatchTree(__PHYSFS_DirTreeEntry *tree_entry, CUEBINInfo *info)
                     {
                         PHYSFS_uint64 sector_count = (unpk_entry->size + 2047) / 2048;
                         unpk_entry->startPos = parsed_bytes + local_sector * 2352;
+                        unpk_entry->size = sector_count * 2352;
+                    }
+                    else if (track->logical_sector_size == 2048 &&
+                             local_sector < track->sector_count &&
+                             unpk_entry->size > 0 &&
+                             cueBinIsStream(cuebin_file, track, local_sector))
+                    {
+                        PHYSFS_uint64 sector_count = (unpk_entry->size + 2047) / 2048;
+                        unpk_entry->startPos = CUEBIN_RAW_BIT | ((parsed_sectors + local_sector) * 2352);
                         unpk_entry->size = sector_count * 2352;
                     }
 
