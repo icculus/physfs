@@ -28,6 +28,8 @@ typedef struct
 
 typedef struct CUEBINTrack
 {
+    int number;
+    int referenced;
     PHYSFS_sint64 index0;
     PHYSFS_sint64 index1;
     PHYSFS_uint64 sector_count;
@@ -440,6 +442,8 @@ static int cueBinParse(CUEBINInfo *info, char *cue)
             file->tracks = tracks;
             track = &file->tracks[file->track_count];
 
+            track->number = track_number;
+            track->referenced = 0;
             track->index0 = -1;
             track->index1 = -1;
             track->sector_count = 0;
@@ -574,6 +578,7 @@ static void cuebinPatchTree(__PHYSFS_DirTreeEntry *tree_entry, CUEBINInfo *info)
                         PHYSFS_uint64 sector_count = (unpk_entry->size + 2047) / 2048;
                         unpk_entry->startPos = parsed_bytes + local_sector * 2352;
                         unpk_entry->size = sector_count * 2352;
+                        track->referenced = 1;
                     }
                     else if (track->logical_sector_size == 2048 &&
                              local_sector < track->sector_count &&
@@ -593,6 +598,39 @@ static void cuebinPatchTree(__PHYSFS_DirTreeEntry *tree_entry, CUEBINInfo *info)
         tree_entry = tree_entry->sibling;
     }
 } /* cuebinPatchTree */
+
+
+/* Adds CDDA/TRACKnn.PCM for every audio track that no file on the disc points into */
+static void cueBinAddAudioTracks(void *archive, CUEBINInfo *info)
+{
+    UNPKinfo *unpk = (UNPKinfo *) archive;
+    PHYSFS_uint64 parsed_bytes = 0;
+    char name[32];
+    int i;
+    int j;
+
+    /* Never shadow a real CDDA entry on the disc */
+    if (__PHYSFS_DirTreeFind(&unpk->tree, "CDDA") != NULL)
+        return;
+
+    for (i = 0; i < info->file_count; i++)
+    {
+        for (j = 0; j < info->files[i].track_count; j++)
+        {
+            CUEBINTrack *track = &info->files[i].tracks[j];
+
+            if (track->logical_sector_size == 2352 && !track->referenced && track->number >= 0 && track->number <= 99)
+            {
+                const PHYSFS_uint64 pregap = (PHYSFS_uint64) (track->index1 - track->index0);
+
+                sprintf(name, "CDDA/TRACK%02d.PCM", track->number);
+                UNPK_addEntry(archive, name, 0, -1, -1, parsed_bytes + pregap * 2352, (track->sector_count - pregap) * 2352);
+            }
+
+            parsed_bytes += track->sector_count * track->logical_sector_size;
+        }
+    }
+} /* cueBinAddAudioTracks */
 
 
 static void *CUEBIN_openArchive(PHYSFS_Io *io, const char *filename,
@@ -771,6 +809,8 @@ static void *CUEBIN_openArchive(PHYSFS_Io *io, const char *filename,
 
         if (root)
             cuebinPatchTree(root->children, info);
+
+        cueBinAddAudioTracks(archive, info);
     }
 
     return archive;
