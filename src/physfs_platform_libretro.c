@@ -28,6 +28,7 @@
 
 static retro_environment_t physfs_platform_libretro_environ_cb = NULL;
 static struct retro_vfs_interface *physfs_platform_libretro_vfs = NULL;
+static uint32_t physfs_platform_libretro_vfs_version = 0;
 
 
 int __PHYSFS_platformInit(const char *argv0)
@@ -43,6 +44,7 @@ int __PHYSFS_platformInit(const char *argv0)
     BAIL_IF(!environ_cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, &vfs_interface_info), PHYSFS_ERR_UNSUPPORTED, 0);
 
     physfs_platform_libretro_vfs = vfs_interface_info.iface;
+    physfs_platform_libretro_vfs_version = vfs_interface_info.required_interface_version;
     physfs_platform_libretro_environ_cb = environ_cb;
 
     return 1;
@@ -53,6 +55,7 @@ void __PHYSFS_platformDeinit(void)
 {
     physfs_platform_libretro_environ_cb = NULL;
     physfs_platform_libretro_vfs = NULL;
+    physfs_platform_libretro_vfs_version = 0;
 } /* __PHYSFS_platformDeinit */
 
 
@@ -446,10 +449,20 @@ int __PHYSFS_platformMkDir(const char *path)
 
 int __PHYSFS_platformStat(const char *fname, PHYSFS_Stat *st, const int follow)
 {
-    int32_t size;
+    int64_t size = 0;
     int flags;
-    BAIL_IF(physfs_platform_libretro_vfs == NULL || physfs_platform_libretro_vfs->stat == NULL, PHYSFS_ERR_NOT_INITIALIZED, 0);
-    flags = physfs_platform_libretro_vfs->stat(fname, &size);
+    BAIL_IF(physfs_platform_libretro_vfs == NULL, PHYSFS_ERR_NOT_INITIALIZED, 0);
+
+    /* VFS v4 supports 64-bit sizes through stat_64(). */
+    if (physfs_platform_libretro_vfs_version >= 4 && physfs_platform_libretro_vfs->stat_64 != NULL) {
+        flags = physfs_platform_libretro_vfs->stat_64(fname, &size);
+    } else {
+        int32_t size32 = 0;
+        BAIL_IF(physfs_platform_libretro_vfs->stat == NULL, PHYSFS_ERR_NOT_INITIALIZED, 0);
+        flags = physfs_platform_libretro_vfs->stat(fname, &size32);
+        size = size32;
+    }
+
     if (!(flags & RETRO_VFS_STAT_IS_VALID)) {
         BAIL(PHYSFS_ERR_NOT_FOUND, 0);
     }
