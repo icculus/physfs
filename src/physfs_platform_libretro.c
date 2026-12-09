@@ -69,7 +69,8 @@ char *physfs_platform_libretro_get_directory(int libretro_dir, int add_slash)
     size_t dir_length;
 
     BAIL_IF(physfs_platform_libretro_environ_cb == NULL, PHYSFS_ERR_NOT_INITIALIZED, NULL);
-    BAIL_IF(!physfs_platform_libretro_environ_cb(libretro_dir, &dir), PHYSFS_ERR_UNSUPPORTED, NULL);
+    /* the frontend may report success, but not actually provide a dir */
+    BAIL_IF(!physfs_platform_libretro_environ_cb(libretro_dir, &dir) || dir == NULL, PHYSFS_ERR_UNSUPPORTED, NULL);
 
     dir_length = strlen(dir);
     retval = allocator.Malloc(dir_length + 2);
@@ -143,7 +144,18 @@ char *__PHYSFS_platformCalcPrefDir(const char *org, const char *app)
 
 char *__PHYSFS_platformCalcUserDir(void)
 {
-    return physfs_platform_libretro_get_directory(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, 1);
+    char *retval = physfs_platform_libretro_get_directory(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, 1);
+
+    /* fallback to the current working directory */
+    if (retval == NULL) {
+        retval = (char *) allocator.Malloc(3);
+        BAIL_IF(!retval, PHYSFS_ERR_OUT_OF_MEMORY, NULL);
+        retval[0] = '.';
+        retval[1] = __PHYSFS_platformDirSeparator;
+        retval[2] = '\0';
+    }
+
+    return retval;
 } /* __PHYSFS_platformCalcUserDir */
 
 
